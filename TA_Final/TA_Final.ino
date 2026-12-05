@@ -32,12 +32,15 @@ constexpr uint8_t PIN_BLUE = 26;
 constexpr uint8_t PIN_WHITE = 27;
 constexpr uint8_t PIN_FAR_RED = 32;
 constexpr uint8_t PIN_ONE_WIRE = 13;
-constexpr uint8_t PIN_I2C_SDA = 22;
-constexpr uint8_t PIN_I2C_SCL = 21;
 
 constexpr uint8_t LAMP_TRIG[SENSOR_COUNT] = {18, 4};
 constexpr uint8_t LAMP_ECHO[SENSOR_COUNT] = {19, 36};
-constexpr uint8_t LIGHT_ADDR[SENSOR_COUNT] = {0x23, 0x5C};
+constexpr uint8_t LIGHT_ADDR = 0x23;
+constexpr uint32_t LIGHT_I2C_HZ = 25000;
+constexpr uint8_t LIGHT_SDA[SENSOR_COUNT] = {14, 22}; // Pot A, Pot B
+constexpr uint8_t LIGHT_SCL[SENSOR_COUNT] = {33, 21}; // Pot A, Pot B
+TwoWire *const LIGHT_BUSES[SENSOR_COUNT] = {&Wire, &Wire1};
+constexpr const char *LIGHT_BUS_NAMES[SENSOR_COUNT] = {"Wire", "Wire1"};
 constexpr const char *DS_KEYS[SENSOR_COUNT] = {"dsRom1", "dsRom2"};
 constexpr const char *SOIL_CAL_KEYS[SENSOR_COUNT] = {"soilCal1", "soilCal2"};
 constexpr const char *SOIL_ON_KEYS[SENSOR_COUNT] = {"soilOn1", "soilOn2"};
@@ -54,6 +57,9 @@ constexpr unsigned long LED_INTERVAL_MS = 2500;
 constexpr unsigned long LOG_INTERVAL_MS = 5000;
 constexpr unsigned long SERIAL_UPLOAD_INTERVAL_MS = 10000;
 constexpr size_t SERIAL_LOG_MAX_BYTES = 2048;
+constexpr unsigned long SENSOR_DIAGNOSTIC_INTERVAL_MS = 15000;
+constexpr size_t DIAGNOSTIC_LOG_MAX_BYTES = 512;
+constexpr size_t EVENT_LOG_MAX_BYTES = SERIAL_LOG_MAX_BYTES - 2 * DIAGNOSTIC_LOG_MAX_BYTES;
 constexpr unsigned long WIFI_RETRY_MS = 10000;
 constexpr unsigned long BLUETOOTH_CONFIG_MS = 60000;
 constexpr unsigned long TEMP_CONVERSION_MS = 750;
@@ -77,9 +83,13 @@ DallasTemperature ds18b20(&oneWire);
 BH1750 lightMeters[SENSOR_COUNT];
 DeviceAddress dsRom[SENSOR_COUNT] = {};
 bool dsBound[SENSOR_COUNT] = {};
+bool dsDetected[SENSOR_COUNT] = {};
+uint16_t dsDetectedCount = 0;
+bool potBTemperatureSampled = false;
+bool lightBusReady[SENSOR_COUNT] = {};
 bool lightReady[SENSOR_COUNT] = {};
 bool soilEnabled[SENSOR_COUNT] = {true, true};
-bool ultrasonicEnabled = false;
+bool ultrasonicEnabled = true;
 int soilDry[SENSOR_COUNT] = {NILAI_KERING, NILAI_KERING};
 int soilWet[SENSOR_COUNT] = {NILAI_BASAH, NILAI_BASAH};
 
@@ -100,24 +110,36 @@ float soilTemperature[SENSOR_COUNT] = {NAN, NAN};
 float lightLux[SENSOR_COUNT] = {NAN, NAN};
 int pwmRed = 0, pwmBlue = 0, pwmWhite = 0, pwmFarRed = 0;
 uint8_t ultrasonicIndex = 0;
+unsigned long potBEchoUs = 0;
+bool potBDistanceSampled = false;
+float lastPostedTemperatureB = NAN;
+float lastPostedDistanceB = NAN;
+int lastTelemetryHttpStatus = 0;
 unsigned long lastEnvironment = 0, lastUltrasonic = 0, lastLed = 0;
 unsigned long lastLog = 0, lastWifiTry = 0, bluetoothStartedAt = 0;
 unsigned long temperatureRequestedAt = 0;
-unsigned long lastSerialUpload = 0;
-String remoteSerialLog;
+unsigned long lastSerialUpload = 0, lastSensorDiagnostic = 0;
+String remoteSerialLog, bootDiagnosticLog, latestDiagnosticLog;
 
 void captureRemoteLog(const String &message) {
+  if (message.startsWith("[DIAG BOOT]") || message.startsWith("[DIAG]")) {
+    if (message.length() + 1 > DIAGNOSTIC_LOG_MAX_BYTES) return;
+    String &snapshot = message.startsWith("[DIAG BOOT]") ? bootDiagnosticLog : latestDiagnosticLog;
+    snapshot = message;
+    snapshot += '\n';
+    return;
+  }
   const char *sanitized = nullptr;
   if (message.startsWith("[WIFI] Terhubung.")) sanitized = "[WIFI] Terhubung.";
   else if (message.startsWith("[WIFI] Terputus")) sanitized = "[WIFI] Terputus; mencoba ulang.";
   else if (message.startsWith("[WIFI] Menghubungkan")) sanitized = "[WIFI] Mencoba menyambung.";
   else if (!message.startsWith("[LED]") && !message.startsWith("[CLOUD]") &&
            !message.startsWith("[TLS]") && !message.startsWith("[BT]") &&
-           !message.startsWith("[BH1750]")) return;
+           !message.startsWith("[BH1750]") && !message.startsWith("[DS18B20]")) return;
 
   const size_t addedLength = (sanitized ? strlen(sanitized) : message.length()) + 1;
-  if (addedLength > SERIAL_LOG_MAX_BYTES) return;
-  while (remoteSerialLog.length() + addedLength > SERIAL_LOG_MAX_BYTES) {
+  if (addedLength > EVENT_LOG_MAX_BYTES) return;
+  while (remoteSerialLog.length() + addedLength > EVENT_LOG_MAX_BYTES) {
     const int nextLine = remoteSerialLog.indexOf('\n');
     remoteSerialLog.remove(0, nextLine < 0 ? remoteSerialLog.length() : nextLine + 1);
   }
@@ -156,7 +178,6 @@ void loadConfig() {
   if (!preferences.begin("smartpot", true)) return;
   wifiSsid = preferences.getString("ssid", "");
   wifiPassword = preferences.getString("pass", "");
-  ultrasonicEnabled = preferences.getBool("ultraOn", false);
   for (uint8_t i = 0; i < SENSOR_COUNT; ++i) {
     if (preferences.getBytesLength(DS_KEYS[i]) == sizeof(DeviceAddress)) {
       dsBound[i] = preferences.getBytes(DS_KEYS[i], dsRom[i], sizeof(DeviceAddress)) == sizeof(DeviceAddress)
@@ -214,24 +235,53 @@ void maintainWifi(unsigned long now) {
   }
 }
 
-float readUltrasonic(uint8_t trigPin, uint8_t echoPin) {
+unsigned long readUltrasonicPulse(uint8_t trigPin, uint8_t echoPin) {
   digitalWrite(trigPin, LOW);
   delayMicroseconds(2);
   digitalWrite(trigPin, HIGH);
   delayMicroseconds(10);
   digitalWrite(trigPin, LOW);
-  unsigned long duration = pulseIn(echoPin, HIGH, 30000);
-  if (!duration) return NAN;
-  float distance = duration * 0.0343f / 2.0f;
-  return distance >= ULTRASONIC_MIN_CM && distance <= ULTRASONIC_MAX_CM
-    ? distance : NAN;
+  return pulseIn(echoPin, HIGH, 30000);
+}
+
+float echoDistanceCm(unsigned long duration) {
+  return duration * 0.0343f / 2.0f;
 }
 
 void serviceUltrasonic(unsigned long now) {
   if (!ultrasonicEnabled || now - lastUltrasonic < ULTRASONIC_INTERVAL_MS) return;
   lastUltrasonic = now;
-  lampDistance[ultrasonicIndex] = readUltrasonic(LAMP_TRIG[ultrasonicIndex], LAMP_ECHO[ultrasonicIndex]);
+  const unsigned long duration = readUltrasonicPulse(LAMP_TRIG[ultrasonicIndex], LAMP_ECHO[ultrasonicIndex]);
+  const float distance = echoDistanceCm(duration);
+  lampDistance[ultrasonicIndex] = distance >= ULTRASONIC_MIN_CM && distance <= ULTRASONIC_MAX_CM
+    ? distance : NAN;
+  if (ultrasonicIndex == 1) {
+    potBEchoUs = duration;
+    potBDistanceSampled = true;
+  }
   ultrasonicIndex = (ultrasonicIndex + 1) % SENSOR_COUNT;
+}
+
+uint8_t probeLight(TwoWire &bus) {
+  bus.beginTransmission(LIGHT_ADDR);
+  return bus.endTransmission();
+}
+
+void setupLightSensors() {
+  for (uint8_t i = 0; i < SENSOR_COUNT; ++i) {
+    TwoWire &bus = *LIGHT_BUSES[i];
+    lightBusReady[i] = bus.begin(LIGHT_SDA[i], LIGHT_SCL[i], LIGHT_I2C_HZ);
+    String label = "[BH1750] Sensor " + String(i + 1) + " " + LIGHT_BUS_NAMES[i] +
+                   " SDA GPIO " + String(LIGHT_SDA[i]) + " SCL GPIO " + String(LIGHT_SCL[i]);
+    if (!lightBusReady[i]) {
+      report(label + " | I2C gagal mulai | probe 0x23 dan begin() dilewati");
+      continue;
+    }
+    const uint8_t probe = probeLight(bus);
+    lightReady[i] = lightMeters[i].begin(BH1750::CONTINUOUS_HIGH_RES_MODE, LIGHT_ADDR, &bus);
+    report(label + " | probe 0x23 -> " + String(probe) +
+           " | begin() " + (lightReady[i] ? "OK" : "GAGAL"));
+  }
 }
 
 void sampleEnvironment() {
@@ -243,15 +293,47 @@ void sampleEnvironment() {
       soilPercent[i] = soilAdc[i] > 0 && soilAdc[i] < 4095
         ? map(constrain(soilAdc[i], soilWet[i], soilDry[i]), soilDry[i], soilWet[i], 0, 100) : -1;
     }
+    if (!lightBusReady[i]) continue;
     if (!lightReady[i]) {
-      // If it was unplugged, retry initialization without affecting the other address.
-      lightReady[i] = lightMeters[i].begin(BH1750::CONTINUOUS_HIGH_RES_MODE, LIGHT_ADDR[i], &Wire);
-      continue; // Wait until the next sample for the first conversion.
+      TwoWire &bus = *LIGHT_BUSES[i];
+      if (probeLight(bus) == 0) {
+        lightReady[i] = lightMeters[i].begin(BH1750::CONTINUOUS_HIGH_RES_MODE, LIGHT_ADDR, &bus);
+      }
+      continue; // Read the first conversion on the next sample.
     }
     const float lux = lightMeters[i].readLightLevel();
     lightReady[i] = isfinite(lux) && lux >= 0.0f;
     lightLux[i] = lightReady[i] ? lux : NAN;
   }
+}
+
+void scanTemperatureProbes() {
+  bool detected[SENSOR_COUNT] = {};
+  DeviceAddress rom;
+  dsDetectedCount = 0;
+  oneWire.reset_search();
+  while (oneWire.search(rom)) {
+    if (!validDsRom(rom)) continue;
+    ++dsDetectedCount;
+    for (uint8_t i = 0; i < SENSOR_COUNT; ++i) {
+      if (dsBound[i] && memcmp(rom, dsRom[i], sizeof(rom)) == 0) detected[i] = true;
+    }
+  }
+  oneWire.reset_search();
+  if (detected[1] != dsDetected[1]) potBTemperatureSampled = false;
+  for (uint8_t i = 0; i < SENSOR_COUNT; ++i) dsDetected[i] = detected[i];
+}
+
+void startTemperatureConversion() {
+  scanTemperatureProbes();
+  temperatureRequestedAt = millis();
+  if (!dsBound[0] && !dsBound[1]) {
+    temperaturePending = false;
+    return;
+  }
+  ds18b20.requestTemperatures();
+  temperatureRequestedAt = millis();
+  temperaturePending = true;
 }
 
 void serviceTemperature(unsigned long now) {
@@ -261,13 +343,10 @@ void serviceTemperature(unsigned long now) {
       float value = dsBound[i] ? ds18b20.getTempC(dsRom[i]) : NAN;
       soilTemperature[i] = value >= -55.0f && value <= 125.0f && value != 85.0f ? value : NAN;
     }
+    potBTemperatureSampled = dsBound[1];
     temperaturePending = false;
   }
-  if ((dsBound[0] || dsBound[1]) && now - temperatureRequestedAt >= ENV_INTERVAL_MS) {
-    ds18b20.requestTemperatures();
-    temperatureRequestedAt = now;
-    temperaturePending = true;
-  }
+  if (now - temperatureRequestedAt >= ENV_INTERVAL_MS) startTemperatureConversion();
 }
 
 bool cloudReady() {
@@ -447,14 +526,17 @@ void postTelemetry() {
   http.setTimeout(HTTP_TIMEOUT_MS);
   addCommonHeaders(http);
   http.addHeader("Prefer", "return=minimal");
-  int status = http.POST(body);
+  lastPostedTemperatureB = soilTemperature[1];
+  lastPostedDistanceB = lampDistance[1];
+  const int status = http.POST(body);
+  lastTelemetryHttpStatus = status;
   if (status == HTTP_CODE_CREATED) report("[CLOUD] Log tersimpan (HTTP 201)");
   else reportHttpError("CLOUD", status, client);
   http.end();
 }
 
 void uploadRemoteSerial() {
-  if (!cloudReady() || remoteSerialLog.isEmpty()) return;
+  if (!cloudReady()) return;
   WiFiClientSecure client;
   client.setInsecure(); // Same HTTPS configuration as telemetry in this prototype.
   client.setHandshakeTimeout(3);
@@ -464,7 +546,13 @@ void uploadRemoteSerial() {
   http.setTimeout(2000);
   addCommonHeaders(http);
   JsonDocument json;
-  json["log_text"] = remoteSerialLog;
+  String snapshot;
+  snapshot.reserve(bootDiagnosticLog.length() + remoteSerialLog.length() + latestDiagnosticLog.length());
+  snapshot += bootDiagnosticLog;
+  snapshot += remoteSerialLog;
+  snapshot += latestDiagnosticLog;
+  if (snapshot.isEmpty()) { http.end(); return; }
+  json["log_text"] = snapshot;
   String body;
   serializeJson(json, body);
   const int status = http.POST(body);
@@ -480,6 +568,75 @@ String romText(const uint8_t *rom) {
   char text[17];
   for (uint8_t i = 0; i < 8; ++i) snprintf(text + i * 2, 3, "%02X", static_cast<unsigned>(rom[i]));
   return String(text);
+}
+
+String diagnosticValue(float value) {
+  return isfinite(value) ? String(value, 4) : "null";
+}
+
+void reportSensorDiagnostics(bool boot) {
+  String message = boot ? "[DIAG BOOT]" : "[DIAG]";
+  message += " Uptime " + String(millis() / 1000) + " s";
+  message += "\nDS18B20 GPIO 13 | ROM terdeteksi: " + String(dsDetectedCount);
+  message += " | A: " + (dsBound[0] ? romText(dsRom[0]) : String("kosong"));
+  message += " | B: " + (dsBound[1] ? romText(dsRom[1]) : String("kosong"));
+  message += "\nSuhu Pot B: ";
+  if (!dsBound[1]) message += "slot belum dipetakan";
+  else if (!dsDetected[1]) message += "ROM terpetakan, sensor tidak terdeteksi";
+  else if (!potBTemperatureSampled) message += "konversi belum selesai";
+  else if (!isfinite(soilTemperature[1])) message += "bacaan gagal";
+  else message += diagnosticValue(soilTemperature[1]) + " C (valid)";
+
+  message += "\nUltrasonik B TRIG 4 / ECHO 36: ";
+  if (!ultrasonicEnabled) message += "nonaktif";
+  else if (!potBDistanceSampled) message += "aktif | menunggu pengukuran";
+  else if (!potBEchoUs) message += "aktif | ECHO timeout / tidak ada pulsa";
+  else {
+    message += "aktif | pulsa " + String(potBEchoUs) + " us | " +
+               String(echoDistanceCm(potBEchoUs), 2) + " cm";
+    message += isfinite(lampDistance[1]) ? " (valid)" : " (jarak di luar batas)";
+  }
+
+  message += "\nPOST terakhir: ";
+  if (lastTelemetryHttpStatus == 0) message += "belum ada percobaan";
+  else {
+    message += "HTTP " + String(lastTelemetryHttpStatus);
+    message += " | suhu_tanah_2=" + diagnosticValue(lastPostedTemperatureB);
+    message += " | jarak_lampu_2=" + diagnosticValue(lastPostedDistanceB);
+  }
+  report(message);
+}
+
+bool saveDsRom(uint8_t slot, const uint8_t *rom) {
+  if (!preferences.begin("smartpot", false)) return false;
+  const bool saved = preferences.putBytes(DS_KEYS[slot], rom, sizeof(DeviceAddress)) == sizeof(DeviceAddress);
+  preferences.end();
+  return saved;
+}
+
+void autoBindDsProbes() {
+  for (uint8_t slot = 0; slot < SENSOR_COUNT; ++slot) {
+    if (dsBound[slot]) continue;
+    const uint8_t other = 1 - slot;
+    DeviceAddress rom, candidate;
+    bool found = false;
+    oneWire.reset_search();
+    while (oneWire.search(rom)) {
+      if (!validDsRom(rom) || (dsBound[other] && memcmp(rom, dsRom[other], sizeof(rom)) == 0)) continue;
+      if (!found || memcmp(rom, candidate, sizeof(rom)) < 0) {
+        memcpy(candidate, rom, sizeof(candidate));
+        found = true;
+      }
+    }
+    oneWire.reset_search();
+    if (!found) continue;
+
+    const bool saved = saveDsRom(slot, candidate);
+    memcpy(dsRom[slot], candidate, sizeof(candidate));
+    dsBound[slot] = true;
+    report("[DS18B20] Slot " + String(slot + 1) + " = " + romText(candidate) +
+           (saved ? " | otomatis, tersimpan" : " | otomatis, gagal simpan ke NVS"));
+  }
 }
 
 void listDsProbes() {
@@ -513,14 +670,12 @@ void bindDsProbe(const String &command) {
     report("[ERR] ROM tidak valid atau sudah terikat ke slot lain.");
     return;
   }
-  if (!preferences.begin("smartpot", false)) { report("[ERR] NVS tidak dapat dibuka."); return; }
-  bool saved = preferences.putBytes(DS_KEYS[index], rom, sizeof(rom)) == sizeof(rom);
-  preferences.end();
-  if (!saved) { report("[ERR] ROM gagal disimpan."); return; }
+  if (!saveDsRom(index, rom)) { report("[ERR] ROM gagal disimpan."); return; }
   memcpy(dsRom[index], rom, sizeof(rom));
   dsBound[index] = true;
   soilTemperature[index] = NAN;
-  temperaturePending = false;
+  if (index == 1) potBTemperatureSampled = false;
+  startTemperatureConversion();
   report("[OK] DS18B20 " + String(slot) + " = " + romText(rom));
 }
 
@@ -569,10 +724,10 @@ void printStatus() {
            " | kering/basah " + String(soilDry[i]) + "/" + String(soilWet[i]));
     report("Suhu " + slot + ": " + sensorText(soilTemperature[i], "C") +
            " | ROM " + (dsBound[i] ? romText(dsRom[i]) : "belum dipetakan"));
-    report("Cahaya " + slot + " (0x" + String(LIGHT_ADDR[i], HEX) + "): " + sensorText(lightLux[i], "lux"));
+    report("Lux " + slot + ": " + sensorText(lightLux[i], "lux"));
     report("Jarak lampu " + slot + ": " + sensorText(lampDistance[i], "cm"));
   }
-  report(ultrasonicEnabled ? "Ultrasonik: ON" : "Ultrasonik: OFF. Aktifkan setelah ECHO aman.");
+  report(ultrasonicEnabled ? "Ultrasonik: ON" : "Ultrasonik: OFF sampai diaktifkan atau restart.");
   report("Pompa: OFF (terkunci; prasyarat penyiraman belum ditentukan).");
   report("LED: " + String(localLedOverride ? "LOKAL" : (hstMode ? "HST" : "WEBSITE")) +
          " | fase: " + activePhase + " | HST: " + String(activeHst));
@@ -584,7 +739,7 @@ void printHelp() {
   report("WIFI <SSID>|<PASSWORD>  - timpa Wi-Fi tersimpan");
   report("DS LIST / DS BIND <1|2> <ROM 16 digit> / DS CLEAR <1|2>");
   report("SOIL CAL <1|2> <kering> <basah> / SOIL <1|2> ON|OFF");
-  report("ULTRA ON|OFF  - ON hanya setelah kedua ECHO aman untuk GPIO 3,3 V");
+  report("ULTRA ON|OFF  - kontrol sementara; aktif setiap boot");
   report("BT OFF  - mulai HTTPS sekarang; BT aktif lagi setelah restart");
   report("LED <R> <B> <W> <FR>  - tes PWM lokal 0-255");
   report("LED AUTO  - kembali mengikuti mode website/HST Supabase");
@@ -620,22 +775,19 @@ void processCommand(String command) {
     preferences.end();
     if (!removed) { report("[ERR] ROM gagal dihapus."); return; }
     dsBound[i] = false;
+    dsDetected[i] = false;
+    if (i == 1) potBTemperatureSampled = false;
     soilTemperature[i] = NAN;
     report("[OK] Slot DS18B20 " + String(i + 1) + " dikosongkan.");
   } else if (upper.startsWith("SOIL ")) {
     configureSoil(upper);
   } else if (upper == "ULTRA ON" || upper == "ULTRA OFF") {
-    const bool enabled = upper == "ULTRA ON";
-    if (!enabled) {
-      ultrasonicEnabled = false;
+    ultrasonicEnabled = upper == "ULTRA ON";
+    if (!ultrasonicEnabled) {
       for (float &distance : lampDistance) distance = NAN;
+      potBDistanceSampled = false;
     }
-    if (!preferences.begin("smartpot", false)) { report("[ERR] NVS tidak dapat dibuka."); return; }
-    const size_t saved = preferences.putBool("ultraOn", enabled);
-    preferences.end();
-    if (!saved) { report("[ERR] Setelan ultrasonik gagal disimpan."); return; }
-    ultrasonicEnabled = enabled;
-    report(enabled ? "[OK] Ultrasonik ON." : "[OK] Ultrasonik OFF.");
+    report(ultrasonicEnabled ? "[OK] Ultrasonik ON." : "[OK] Ultrasonik OFF sampai restart atau ULTRA ON.");
   } else if (upper == "BT OFF") {
     stopBluetooth();
   } else if (upper == "LED AUTO" || upper == "LED WEBSITE") {
@@ -697,28 +849,20 @@ void setupPins() {
 void setup() {
   setupPins();
   Serial.begin(115200);
-  remoteSerialLog.reserve(SERIAL_LOG_MAX_BYTES);
+  remoteSerialLog.reserve(EVENT_LOG_MAX_BYTES);
   bluetoothActive = SerialBT.begin("ESP32_PlantGrowth");
   bluetoothStartedAt = millis();
   applyPwm(0, 0, 0, 0);
   analogReadResolution(12);
-  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
-  const uint8_t alamatBH1750[] = {0x23, 0x5C};
-
-  for (uint8_t alamat : alamatBH1750) {
-    Wire.beginTransmission(alamat);
-    uint8_t hasil = Wire.endTransmission();
-    Serial.printf("[TES I2C] 0x%02X -> %u\n",
-                  static_cast<unsigned>(alamat),
-                  static_cast<unsigned>(hasil));
-  }
+  setupLightSensors();
   ds18b20.begin();
   ds18b20.setWaitForConversion(false);
   loadConfig();
-  for (uint8_t i = 0; i < SENSOR_COUNT; ++i) {
-    lightReady[i] = lightMeters[i].begin(BH1750::CONTINUOUS_HIGH_RES_MODE, LIGHT_ADDR[i], &Wire);
-    if (!lightReady[i]) report("[BH1750] Sensor " + String(i + 1) + " tidak ditemukan.");
-  }
+  autoBindDsProbes();
+  startTemperatureConversion();
+  lastUltrasonic = millis() - ULTRASONIC_INTERVAL_MS;
+  serviceUltrasonic(millis());
+  reportSensorDiagnostics(true);
   WiFi.persistent(false); // Kredensial disimpan oleh Preferences, namespace smartpot.
   if (wifiSsid.isEmpty()) {
     report("[WIFI] Belum dikonfigurasi. Kirim WIFI <SSID>|<PASSWORD> sekali lewat USB Serial atau Bluetooth.");
@@ -731,8 +875,8 @@ void setup() {
   lastLed = millis() - LED_INTERVAL_MS;
   lastLog = millis();
   lastSerialUpload = millis();
+  lastSensorDiagnostic = millis();
   report("IoT Smart Pot lengkap siap. Ketik HELP.");
-  if (!ultrasonicEnabled) report("Ultrasonik OFF. Pastikan ECHO 3,3 V, lalu kirim ULTRA ON.");
 }
 
 void loop() {
@@ -754,6 +898,10 @@ void loop() {
   if (now - lastLog >= LOG_INTERVAL_MS) {
     lastLog = now;
     postTelemetry();
+  }
+  if (millis() - lastSensorDiagnostic >= SENSOR_DIAGNOSTIC_INTERVAL_MS) {
+    lastSensorDiagnostic = millis();
+    reportSensorDiagnostics(false);
   }
   if (millis() - lastSerialUpload >= SERIAL_UPLOAD_INTERVAL_MS) {
     lastSerialUpload = millis();
