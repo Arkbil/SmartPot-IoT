@@ -58,3 +58,9 @@ Untuk upload melalui kabel USB, lepaskan suplai step-down dari ESP32 terlebih da
 - Untuk suhu Pot B, **slot belum dipetakan** berarti belum ada ROM yang disimpan untuk slot itu. **ROM terpetakan, sensor tidak terdeteksi** berarti ROM tersebut tidak muncul pada pencarian bus. **Konversi belum selesai** berarti bacaan pertama belum siap. **Bacaan gagal** berarti ROM ditemukan, tetapi hasil bacaan tidak valid. Status **valid** menampilkan suhu dalam °C.
 - Untuk jarak Pot B, **ECHO timeout / tidak ada pulsa** berarti ESP32 tidak menerima pulsa sebelum 30 ms. Jika pulsa diterima, log menampilkan durasi dalam mikrodetik dan jarak mentah dalam cm. Jarak di luar 2–400 cm dikirim sebagai `null`.
 - **POST terakhir** menampilkan kedua nilai Pot B yang dikirim dan hasil request. `HTTP 201` berarti Supabase menerima barisnya. Jika hasilnya `201` dengan `null`, cocokkan dengan diagnosis sensor. Jika hasilnya `201` dengan angka, cocokkan dengan bacaan Pot B dan waktu telemetri terbaru di dashboard.
+
+## Diagnosis koneksi Wi-Fi dari posisi pemasangan
+
+Buka [WifiConnectProbe.ino](diagnostics/WifiConnectProbe/WifiConnectProbe.ino). Gunakan **ESP32 Dev Module** dengan partisi **Huge APP**, matikan opsi **Erase All Flash Before Sketch Upload**, dan lepaskan suplai step-down sebelum menghubungkan USB. Upload ke board yang sama, buka Serial Monitor pada 115200 baud, lalu tekan EN sekali.
+
+Sketch membaca SSID dan password yang sudah disimpan firmware. Baris `[SCAN]` menunjukkan apakah ESP32 melihat target, kanal, serta RSSI. Baris `[RESULT]` melaporkan koneksi atau timeout. Firmware ini khusus uji Wi-Fi. Upload kembali `TA_Final.ino` setelah pengujian untuk melanjutkan operasi Smart Pot.
