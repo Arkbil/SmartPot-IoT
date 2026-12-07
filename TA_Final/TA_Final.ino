@@ -10,6 +10,7 @@
 #include <DallasTemperature.h>
 #include <BH1750.h>
 #include <driver/gpio.h>
+#include <atomic>
 #include <time.h>
 
 #if !defined(CONFIG_BT_ENABLED) || !defined(CONFIG_BLUEDROID_ENABLED)
@@ -21,7 +22,6 @@
 // ECHO 5 V wajib diturunkan ke 3,3 V sebelum terhubung ke ESP32.
 
 constexpr char SUPABASE_URL[] = "https://visvnsijjuqnlpzravjl.supabase.co";
-constexpr char SUPABASE_HOST[] = "visvnsijjuqnlpzravjl.supabase.co";
 constexpr char SUPABASE_PUBLISHABLE_KEY[] = "sb_publishable_jx1injfAq07xyvdfx7bg0w_gpWnIocR";
 
 constexpr uint8_t SENSOR_COUNT = 2;
@@ -61,6 +61,8 @@ constexpr unsigned long SENSOR_DIAGNOSTIC_INTERVAL_MS = 15000;
 constexpr size_t DIAGNOSTIC_LOG_MAX_BYTES = 512;
 constexpr size_t EVENT_LOG_MAX_BYTES = SERIAL_LOG_MAX_BYTES - 2 * DIAGNOSTIC_LOG_MAX_BYTES;
 constexpr unsigned long WIFI_RETRY_MS = 10000;
+constexpr unsigned long WIFI_CONNECT_TIMEOUT_MS = 25000;
+constexpr unsigned long WIFI_DISCONNECT_TIMEOUT_MS = 1000;
 constexpr unsigned long BLUETOOTH_CONFIG_MS = 60000;
 constexpr unsigned long TEMP_CONVERSION_MS = 750;
 constexpr uint16_t HTTP_TIMEOUT_MS = 10000;
@@ -98,7 +100,11 @@ String usbLine, bluetoothLine;
 String plantingDate, activePhase = "manual";
 bool usbOverflow = false, bluetoothOverflow = false;
 bool localLedOverride = false;
-bool wifiWasConnected = false;
+enum class WifiState { Idle, Connecting, Connected, Disconnecting, RetryWait };
+WifiState wifiState = WifiState::Idle;
+std::atomic<int> wifiDisconnectReason{-1};
+unsigned long wifiStateSince = 0;
+bool wifiSwitchRequested = false;
 bool bluetoothActive = false;
 bool temperaturePending = false;
 bool hstMode = false;
@@ -116,7 +122,7 @@ float lastPostedTemperatureB = NAN;
 float lastPostedDistanceB = NAN;
 int lastTelemetryHttpStatus = 0;
 unsigned long lastEnvironment = 0, lastUltrasonic = 0, lastLed = 0;
-unsigned long lastLog = 0, lastWifiTry = 0, bluetoothStartedAt = 0;
+unsigned long lastLog = 0, bluetoothStartedAt = 0;
 unsigned long temperatureRequestedAt = 0;
 unsigned long lastSerialUpload = 0, lastSensorDiagnostic = 0;
 String remoteSerialLog, bootDiagnosticLog, latestDiagnosticLog;
@@ -131,9 +137,7 @@ void captureRemoteLog(const String &message) {
   }
   const char *sanitized = nullptr;
   if (message.startsWith("[WIFI] Terhubung.")) sanitized = "[WIFI] Terhubung.";
-  else if (message.startsWith("[WIFI] Terputus")) sanitized = "[WIFI] Terputus; mencoba ulang.";
-  else if (message.startsWith("[WIFI] Menghubungkan")) sanitized = "[WIFI] Mencoba menyambung.";
-  else if (!message.startsWith("[LED]") && !message.startsWith("[CLOUD]") &&
+  else if (!message.startsWith("[WIFI]") && !message.startsWith("[LED]") && !message.startsWith("[CLOUD]") &&
            !message.startsWith("[TLS]") && !message.startsWith("[BT]") &&
            !message.startsWith("[BH1750]") && !message.startsWith("[DS18B20]")) return;
 
@@ -163,11 +167,13 @@ void stopBluetooth() {
   Serial.println("[BT] RAM dilepas. Bluetooth aktif lagi setelah restart.");
 }
 
-void saveWifi() {
-  preferences.begin("smartpot", false);
-  preferences.putString("ssid", wifiSsid);
-  preferences.putString("pass", wifiPassword);
+bool saveWifi(const String &ssid, const String &password) {
+  if (!preferences.begin("smartpot", false)) return false;
+  preferences.putString("pass", password.c_str());
+  const bool passwordStored = preferences.isKey("pass") && preferences.getString("pass", "") == password;
+  const bool saved = passwordStored && preferences.putString("ssid", ssid.c_str()) == ssid.length();
   preferences.end();
+  return saved;
 }
 
 bool validDsRom(const uint8_t *rom) {
@@ -209,29 +215,71 @@ void applyPercent(int red, int blue, int white, int farRed) {
            map(white, 0, 100, 0, 255), map(farRed, 0, 100, 0, 255));
 }
 
+void disconnectWifi() {
+  wifiState = WifiState::Disconnecting;
+  wifiStateSince = millis();
+  WiFi.disconnect(); // Async. maintainWifi() confirms the old STA is stopped.
+}
+
 void beginWifi() {
   if (wifiSsid.isEmpty()) return;
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(wifiSsid.c_str(), wifiPassword.c_str());
-  lastWifiTry = millis();
-  report("[WIFI] Menghubungkan ke " + wifiSsid);
+  if (!WiFi.mode(WIFI_STA)) {
+    report("[WIFI] Gagal mengaktifkan STA.");
+    disconnectWifi();
+    return;
+  }
+  WiFi.setAutoReconnect(false);
+  wifiState = WifiState::Connecting;
+  wifiStateSince = millis();
+  report("[WIFI] Menghubungkan; timeout 25 detik.");
+  if (WiFi.begin(wifiSsid.c_str(), wifiPassword.c_str()) == WL_CONNECT_FAILED) {
+    report("[WIFI] Gagal memulai koneksi.");
+    disconnectWifi();
+  }
 }
 
 void maintainWifi(unsigned long now) {
-  if (WiFi.status() == WL_CONNECTED) {
-    if (!wifiWasConnected) {
-      wifiWasConnected = true;
-      configTzTime("WIB-7", "pool.ntp.org");
-      report("[WIFI] Terhubung. IP: " + WiFi.localIP().toString());
-      IPAddress supabaseIp;
-      report(WiFi.hostByName(SUPABASE_HOST, supabaseIp)
-        ? "[DNS] Supabase: " + supabaseIp.toString()
-        : "[DNS] Gagal mencari alamat Supabase.");
-    }
-  } else {
-    if (wifiWasConnected) report("[WIFI] Terputus; akan mencoba ulang.");
-    wifiWasConnected = false;
-    if (!wifiSsid.isEmpty() && now - lastWifiTry >= WIFI_RETRY_MS) beginWifi();
+  const int reason = wifiDisconnectReason.exchange(-1);
+  if (reason >= 0) report("[WIFI] Disconnect reason=" + String(reason));
+
+  switch (wifiState) {
+    case WifiState::Idle:
+    case WifiState::RetryWait:
+      if (wifiState == WifiState::Idle || wifiSwitchRequested || now - wifiStateSince >= WIFI_RETRY_MS) {
+        wifiSwitchRequested = false;
+        beginWifi();
+      }
+      break;
+
+    case WifiState::Connecting:
+    case WifiState::Connected:
+      if (wifiSwitchRequested) {
+        report("[WIFI] Memutus jaringan lama sebelum menyambung ulang.");
+        disconnectWifi();
+      } else if (wifiState == WifiState::Connecting && WiFi.status() == WL_CONNECTED) {
+        wifiState = WifiState::Connected;
+        configTzTime("WIB-7", "pool.ntp.org");
+        report("[WIFI] Terhubung. IP: " + WiFi.localIP().toString());
+      } else if (wifiState == WifiState::Connecting && now - wifiStateSince >= WIFI_CONNECT_TIMEOUT_MS) {
+        report("[WIFI] Timeout koneksi.");
+        disconnectWifi();
+      } else if (wifiState == WifiState::Connected && WiFi.status() != WL_CONNECTED) {
+        report("[WIFI] Terputus; akan mencoba ulang.");
+        disconnectWifi();
+      }
+      break;
+
+    case WifiState::Disconnecting:
+      if (reason != WIFI_REASON_ASSOC_LEAVE && now - wifiStateSince < WIFI_DISCONNECT_TIMEOUT_MS) break;
+      // Stop STA even if the disconnect event never arrives (for example, during association).
+      if (!WiFi.mode(WIFI_OFF)) {
+        wifiStateSince = millis();
+        report("[WIFI] STA belum berhenti; koneksi baru ditunda.");
+        break;
+      }
+      wifiState = wifiSwitchRequested ? WifiState::Idle : WifiState::RetryWait;
+      wifiStateSince = millis();
+      break;
   }
 }
 
@@ -350,7 +398,7 @@ void serviceTemperature(unsigned long now) {
 }
 
 bool cloudReady() {
-  return WiFi.status() == WL_CONNECTED && !bluetoothActive;
+  return wifiState == WifiState::Connected && WiFi.status() == WL_CONNECTED && !bluetoothActive;
 }
 
 void addCommonHeaders(HTTPClient &http) {
@@ -748,22 +796,30 @@ void printHelp() {
 }
 
 void processCommand(String command) {
-  command.trim();
-  if (command.isEmpty()) return;
   String upper = command;
+  upper.trim();
+  if (upper.isEmpty()) return;
   upper.toUpperCase();
   if (upper.startsWith("WIFI ")) {
-    String value = command.substring(5);
-    int separator = value.indexOf('|');
-    if (separator < 1) { report("[ERR] Gunakan WIFI <SSID>|<PASSWORD>"); return; }
-    wifiSsid = value.substring(0, separator);
-    wifiPassword = value.substring(separator + 1);
-    wifiSsid.trim();
-    saveWifi();
-    WiFi.disconnect();
-    wifiWasConnected = false;
-    beginWifi();
-    report("[OK] Wi-Fi tersimpan.");
+    const int separator = command.indexOf('|');
+    if (separator < 0) { report("[ERR] Gunakan WIFI <SSID>|<PASSWORD>"); return; }
+    String ssid = command.substring(0, separator);
+    ssid.trim();
+    ssid.remove(0, 5);
+    ssid.trim();
+    const String password = command.substring(separator + 1);
+    if (ssid.isEmpty() || ssid.length() > 32 || password.length() > 64) {
+      report("[ERR] SSID harus 1-32 byte dan password maksimal 64 byte.");
+      return;
+    }
+    if (!saveWifi(ssid, password)) {
+      report("[ERR] Kredensial Wi-Fi gagal disimpan.");
+      return;
+    }
+    wifiSsid = ssid;
+    wifiPassword = password;
+    wifiSwitchRequested = true;
+    report("[OK] Wi-Fi tersimpan; pergantian jaringan dijadwalkan.");
   } else if (upper == "DS LIST") {
     listDsProbes();
   } else if (upper.startsWith("DS BIND ")) {
@@ -864,11 +920,14 @@ void setup() {
   serviceUltrasonic(millis());
   reportSensorDiagnostics(true);
   WiFi.persistent(false); // Kredensial disimpan oleh Preferences, namespace smartpot.
+  WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t info) {
+    // Wi-Fi events run on a separate task. Log the reason in loop().
+    wifiDisconnectReason.store(info.wifi_sta_disconnected.reason);
+  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   if (wifiSsid.isEmpty()) {
     report("[WIFI] Belum dikonfigurasi. Kirim WIFI <SSID>|<PASSWORD> sekali lewat USB Serial atau Bluetooth.");
   } else {
     report("[WIFI] Menyambung otomatis dengan jaringan tersimpan.");
-    beginWifi();
   }
   // Give both BH1750 sensors their first conversion before reading.
   lastEnvironment = millis();

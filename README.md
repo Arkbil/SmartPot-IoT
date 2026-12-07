@@ -33,7 +33,7 @@ Pompa terkunci OFF, termasuk untuk `PUMP ON` dan `PUMP AUTO`, sampai ada pemerik
 4. **Ultrasonik:** pastikan kedua pembagi tegangan ECHO terpasang, lalu nyalakan ESP32. Letakkan target datar pada jarak berbeda di tiap sensor dan gerakkan satu target saja. Periksa `Jarak lampu 1` dan `Jarak lampu 2` di `STATUS`. Uji satu sensor dilepas saat daya mati. Timeout dikirim sebagai null dan sensor pasangannya tetap terbaca.
 5. **Pompa dan LED:** dengan beban pompa dilepas, cek relay selalu OFF saat boot serta saat mengirim `PUMP ON`. Uji empat slider dengan intensitas yang sudah aman bagi rangkaian, lalu cocokkan PWM di `STATUS` dan dashboard. `LED <R> <B> <W> <FR>` mengizinkan tes lokal dengan nilai 0–255; `LED AUTO` kembali mengikuti perintah website. Mode HST tetap mengikuti profil, tanggal tanam, dan jam WIB dari firmware yang ada.
 
-`WIFI <SSID>|<PASSWORD>` mengonfigurasi Wi-Fi jika belum disimpan. Bluetooth `ESP32_PlantGrowth` aktif sekitar 60 detik sejak boot sebelum HTTPS dimulai. `BT OFF` mengakhiri sesi lebih awal. `STATUS` dan `HELP` tersedia lewat USB kapan saja.
+`WIFI <SSID>|<PASSWORD>` menyimpan kredensial ke NVS dan menjadwalkan perpindahan jaringan. Firmware menuntaskan pemutusan STA lama sebelum mencoba kredensial baru. Setiap percobaan menunggu hingga 25 detik dan percobaan ulang dijadwalkan 10 detik setelah STA berhenti. Kode `[WIFI] Disconnect reason=<kode>` dicetak ke log tanpa password. Bluetooth `ESP32_PlantGrowth` aktif sekitar 60 detik sejak boot sebelum HTTPS dimulai. `BT OFF` mengakhiri sesi lebih awal. `STATUS` dan `HELP` tersedia lewat USB kapan saja.
 
 ## Supabase dan dashboard
 
