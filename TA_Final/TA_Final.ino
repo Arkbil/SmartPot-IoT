@@ -106,6 +106,7 @@ std::atomic<int> wifiDisconnectReason{-1};
 unsigned long wifiStateSince = 0;
 bool wifiSwitchRequested = false;
 bool bluetoothActive = false;
+bool runtimeStarted = false;
 bool temperaturePending = false;
 bool hstMode = false;
 int soilPercent[SENSOR_COUNT] = {-1, -1};
@@ -137,6 +138,7 @@ void captureRemoteLog(const String &message) {
   }
   const char *sanitized = nullptr;
   if (message.startsWith("[WIFI] Terhubung.")) sanitized = "[WIFI] Terhubung.";
+  else if (message.startsWith("[WIFI] Menghubungkan ke ")) sanitized = "[WIFI] Menghubungkan; timeout 25 detik.";
   else if (!message.startsWith("[WIFI]") && !message.startsWith("[LED]") && !message.startsWith("[CLOUD]") &&
            !message.startsWith("[TLS]") && !message.startsWith("[BT]") &&
            !message.startsWith("[BH1750]") && !message.startsWith("[DS18B20]")) return;
@@ -155,6 +157,12 @@ void report(const String &message) {
   Serial.println(message);
   if (bluetoothActive) SerialBT.println(message);
   captureRemoteLog(message);
+}
+
+void startBluetoothConfig() {
+  bluetoothActive = SerialBT.begin("ESP32_PlantGrowth");
+  bluetoothStartedAt = millis();
+  report(bluetoothActive ? "[BT] Jendela konfigurasi aktif 60 detik." : "[BT] Gagal memulai konfigurasi.");
 }
 
 void stopBluetooth() {
@@ -229,9 +237,10 @@ void beginWifi() {
     return;
   }
   WiFi.setAutoReconnect(false);
+  if (!WiFi.setSleep(false)) report("[WIFI] Gagal menonaktifkan hemat daya Wi-Fi.");
   wifiState = WifiState::Connecting;
   wifiStateSince = millis();
-  report("[WIFI] Menghubungkan; timeout 25 detik.");
+  report("[WIFI] Menghubungkan ke " + wifiSsid + "; timeout 25 detik.");
   if (WiFi.begin(wifiSsid.c_str(), wifiPassword.c_str()) == WL_CONNECT_FAILED) {
     report("[WIFI] Gagal memulai koneksi.");
     disconnectWifi();
@@ -902,33 +911,18 @@ void setupPins() {
   }
 }
 
-void setup() {
-  setupPins();
-  Serial.begin(115200);
-  remoteSerialLog.reserve(EVENT_LOG_MAX_BYTES);
-  bluetoothActive = SerialBT.begin("ESP32_PlantGrowth");
-  bluetoothStartedAt = millis();
-  applyPwm(0, 0, 0, 0);
+void startRuntime() {
+  runtimeStarted = true;
+  startBluetoothConfig();
   analogReadResolution(12);
   setupLightSensors();
   ds18b20.begin();
   ds18b20.setWaitForConversion(false);
-  loadConfig();
   autoBindDsProbes();
   startTemperatureConversion();
   lastUltrasonic = millis() - ULTRASONIC_INTERVAL_MS;
   serviceUltrasonic(millis());
   reportSensorDiagnostics(true);
-  WiFi.persistent(false); // Kredensial disimpan oleh Preferences, namespace smartpot.
-  WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t info) {
-    // Wi-Fi events run on a separate task. Log the reason in loop().
-    wifiDisconnectReason.store(info.wifi_sta_disconnected.reason);
-  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
-  if (wifiSsid.isEmpty()) {
-    report("[WIFI] Belum dikonfigurasi. Kirim WIFI <SSID>|<PASSWORD> sekali lewat USB Serial atau Bluetooth.");
-  } else {
-    report("[WIFI] Menyambung otomatis dengan jaringan tersimpan.");
-  }
   // Give both BH1750 sensors their first conversion before reading.
   lastEnvironment = millis();
   lastLed = millis() - LED_INTERVAL_MS;
@@ -938,11 +932,38 @@ void setup() {
   report("IoT Smart Pot lengkap siap. Ketik HELP.");
 }
 
+void setup() {
+  setupPins();
+  Serial.begin(115200);
+  remoteSerialLog.reserve(EVENT_LOG_MAX_BYTES);
+  applyPwm(0, 0, 0, 0);
+  loadConfig();
+  WiFi.persistent(false); // Kredensial disimpan oleh Preferences, namespace smartpot.
+  WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t info) {
+    // Wi-Fi events run on a separate task. Log the reason in loop().
+    wifiDisconnectReason.store(info.wifi_sta_disconnected.reason);
+  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  if (wifiSsid.isEmpty()) {
+    report("[WIFI] Belum dikonfigurasi. Kirim WIFI <SSID>|<PASSWORD> sekali lewat USB Serial atau Bluetooth.");
+    startRuntime();
+  } else {
+    report("[WIFI] Uji koneksi pertama sebelum memulai Bluetooth dan sensor.");
+  }
+}
+
 void loop() {
   readCommands(Serial, usbLine, usbOverflow);
   if (bluetoothActive) readCommands(SerialBT, bluetoothLine, bluetoothOverflow);
   unsigned long now = millis();
   maintainWifi(now);
+  if (!runtimeStarted) {
+    if (wifiState == WifiState::Connected || wifiState == WifiState::RetryWait) startRuntime();
+    else {
+      delay(2); // Yield to the Wi-Fi task without blocking the connection state machine.
+      return;
+    }
+    now = millis();
+  }
   if (bluetoothActive && now - bluetoothStartedAt >= BLUETOOTH_CONFIG_MS) stopBluetooth();
   serviceUltrasonic(now);
   serviceTemperature(now);
