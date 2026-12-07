@@ -64,3 +64,5 @@ Untuk upload melalui kabel USB, lepaskan suplai step-down dari ESP32 terlebih da
 Buka [WifiConnectProbe.ino](diagnostics/WifiConnectProbe/WifiConnectProbe.ino). Gunakan **ESP32 Dev Module** dengan partisi **Huge APP**, matikan opsi **Erase All Flash Before Sketch Upload**, dan lepaskan suplai step-down sebelum menghubungkan USB. Upload ke board yang sama, buka Serial Monitor pada 115200 baud, lalu tekan EN sekali.
 
 Sketch membaca SSID dan password yang sudah disimpan firmware. Baris `[SCAN]` menunjukkan apakah ESP32 melihat target, kanal, serta RSSI. Baris `[RESULT]` melaporkan koneksi atau timeout. Firmware ini khusus uji Wi-Fi. Upload kembali `TA_Final.ino` setelah pengujian untuk melanjutkan operasi Smart Pot.
+
+Jika percobaan otomatis gagal, kirim `TEST <password hotspot>` melalui Serial Monitor dengan **New Line**. Gunakan password dari pengaturan hotspot saat ini. Sketch menampilkan apakah input sama dengan password tersimpan, lalu mencoba autentikasi ke SSID yang sama. Password baru hanya ditulis ke NVS setelah koneksi berhasil. Bagikan baris respons `[TEST]` dan `[RESULT]` saja.
