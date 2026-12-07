@@ -10,6 +10,7 @@
 #include <DallasTemperature.h>
 #include <BH1750.h>
 #include <driver/gpio.h>
+#include <esp_system.h>
 #include <atomic>
 #include <time.h>
 
@@ -895,19 +896,36 @@ void readCommands(Stream &port, String &line, bool &overflow) {
   }
 }
 
+void setupOutput(uint8_t pin, uint8_t initialLevel) {
+  gpio_set_level(static_cast<gpio_num_t>(pin), initialLevel);
+  pinMode(pin, OUTPUT);
+}
+
 void setupPins() {
-  gpio_set_level(static_cast<gpio_num_t>(PIN_RELAY), RELAY_OFF);
-  pinMode(PIN_RELAY, OUTPUT);
-  digitalWrite(PIN_RELAY, RELAY_OFF);
-  pinMode(PIN_RED, OUTPUT);
-  pinMode(PIN_BLUE, OUTPUT);
-  pinMode(PIN_WHITE, OUTPUT);
-  pinMode(PIN_FAR_RED, OUTPUT);
+  setupOutput(PIN_RELAY, RELAY_OFF);
+  setupOutput(PIN_RED, LOW);
+  setupOutput(PIN_BLUE, LOW);
+  setupOutput(PIN_WHITE, LOW);
+  setupOutput(PIN_FAR_RED, LOW);
   for (uint8_t i = 0; i < SENSOR_COUNT; ++i) {
     pinMode(SOIL_PINS[i], INPUT);
-    pinMode(LAMP_TRIG[i], OUTPUT);
     pinMode(LAMP_ECHO[i], INPUT);
-    digitalWrite(LAMP_TRIG[i], LOW);
+    setupOutput(LAMP_TRIG[i], LOW);
+  }
+}
+
+const char *resetReasonLabel(esp_reset_reason_t reason) {
+  switch (reason) {
+    case ESP_RST_POWERON: return "POWERON";
+    case ESP_RST_EXT: return "EXTERNAL";
+    case ESP_RST_SW: return "SOFTWARE";
+    case ESP_RST_PANIC: return "PANIC";
+    case ESP_RST_INT_WDT: return "INTERRUPT_WATCHDOG";
+    case ESP_RST_TASK_WDT: return "TASK_WATCHDOG";
+    case ESP_RST_WDT: return "WATCHDOG";
+    case ESP_RST_BROWNOUT: return "BROWNOUT";
+    case ESP_RST_PWR_GLITCH: return "POWER_GLITCH";
+    default: return "OTHER";
   }
 }
 
@@ -935,8 +953,13 @@ void startRuntime() {
 void setup() {
   setupPins();
   Serial.begin(115200);
-  remoteSerialLog.reserve(EVENT_LOG_MAX_BYTES);
+  const esp_reset_reason_t resetReason = esp_reset_reason();
+  Serial.printf("[BOOT] reset=%s (%d)\n", resetReasonLabel(resetReason), static_cast<int>(resetReason));
   applyPwm(0, 0, 0, 0);
+  Serial.printf("[BOOT] output commands: relay GPIO%u=%s | PWM R/B/W/FR=0/0/0/0 | TRIG GPIO%u/GPIO%u=LOW\n",
+                static_cast<unsigned>(PIN_RELAY), RELAY_OFF == LOW ? "LOW" : "HIGH",
+                static_cast<unsigned>(LAMP_TRIG[0]), static_cast<unsigned>(LAMP_TRIG[1]));
+  remoteSerialLog.reserve(EVENT_LOG_MAX_BYTES);
   loadConfig();
   WiFi.persistent(false); // Kredensial disimpan oleh Preferences, namespace smartpot.
   WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t info) {
