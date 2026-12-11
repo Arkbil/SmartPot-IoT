@@ -56,7 +56,7 @@ constexpr float ULTRASONIC_MAX_CM = 400.0f;
 constexpr unsigned long ENV_INTERVAL_MS = 2000;
 constexpr unsigned long ULTRASONIC_INTERVAL_MS = 70;
 constexpr unsigned long LED_INTERVAL_MS = 2500;
-constexpr unsigned long LOG_INTERVAL_MS = 5000;
+constexpr unsigned long LOG_INTERVAL_MS = 2000;
 constexpr unsigned long SERIAL_UPLOAD_INTERVAL_MS = 10000;
 constexpr size_t SERIAL_BATCH_MAX_BYTES = 4096;
 constexpr size_t SERIAL_QUEUE_MAX_BYTES = 8192;
@@ -80,6 +80,9 @@ struct LedProfile {
 };
 
 BluetoothSerial SerialBT;
+// All Supabase requests are sequential and use the same host.
+WiFiClientSecure supabaseTls;
+HTTPClient supabaseHttp;
 Preferences preferences;
 OneWire oneWire(PIN_ONE_WIRE);
 DallasTemperature ds18b20(&oneWire);
@@ -270,6 +273,7 @@ void maintainWifi(unsigned long now) {
     case WifiState::Disconnecting:
       if (reason != WIFI_REASON_ASSOC_LEAVE && now - wifiStateSince < WIFI_DISCONNECT_TIMEOUT_MS) break;
       // Stop STA even if the disconnect event never arrives (for example, during association).
+      supabaseTls.stop();
       if (!WiFi.mode(WIFI_OFF)) {
         wifiStateSince = millis();
         report("[WIFI] STA belum berhenti; koneksi baru ditunda.");
@@ -465,10 +469,9 @@ bool applyHstLighting() {
 
 void pollLed() {
   if (!cloudReady() || localLedOverride) return;
-  WiFiClientSecure client;
-  client.setInsecure();
+  auto &client = supabaseTls;
+  auto &http = supabaseHttp;
   client.setHandshakeTimeout(15);
-  HTTPClient http;
   String url = String(SUPABASE_URL) +
     "/rest/v1/led_settings?select=red,blue,white,far_red,mode,planting_date,updated_at&order=updated_at.desc&limit=1";
   if (!http.begin(client, url)) {
@@ -481,11 +484,13 @@ void pollLed() {
   int status = http.GET();
   if (status != HTTP_CODE_OK) {
     reportHttpError("LED", status, client);
+    client.stop();
     http.end();
     return;
   }
   StreamString payload;
   const int received = http.writeToStream(&payload); // Removes HTTP chunk framing.
+  if (received <= 0) client.stop();
   http.end();
   if (received <= 0) {
     report("[LED] Body respons gagal dibaca: " + String(received));
@@ -560,10 +565,9 @@ void postTelemetry() {
   String body;
   serializeJson(json, body);
 
-  WiFiClientSecure client;
-  client.setInsecure();
+  auto &client = supabaseTls;
+  auto &http = supabaseHttp;
   client.setHandshakeTimeout(15);
-  HTTPClient http;
   if (!http.begin(client, String(SUPABASE_URL) + "/rest/v1/smartpot_logs")) {
     report("[CLOUD] HTTPS POST gagal dimulai.");
     return;
@@ -578,6 +582,7 @@ void postTelemetry() {
   lastTelemetryHttpStatus = status;
   if (status == HTTP_CODE_CREATED) report("[CLOUD] Log tersimpan (HTTP 201)");
   else reportHttpError("CLOUD", status, client);
+  if (status != HTTP_CODE_CREATED || http.getSize() != 0) client.stop();
   http.end();
 }
 
@@ -596,20 +601,21 @@ void uploadRemoteSerial() {
              static_cast<unsigned long>(randomWords[2]), static_cast<unsigned long>(randomWords[3]));
   }
 
-  WiFiClientSecure client;
-  client.setInsecure(); // Same HTTPS configuration as telemetry in this prototype.
+  auto &client = supabaseTls;
+  auto &http = supabaseHttp;
   client.setHandshakeTimeout(3);
-  HTTPClient http;
   if (!http.begin(client, String(SUPABASE_URL) + "/rest/v1/rpc/smartpot_append_serial_log")) return;
   http.setConnectTimeout(2000);
   http.setTimeout(2000);
   addCommonHeaders(http);
+  http.addHeader("Prefer", "return=minimal");
   JsonDocument json;
   json["batch_id"] = serialBatchId;
   json["log_text"] = remoteSerialLog.substring(0, serialBatchBytes);
   String body;
   serializeJson(json, body);
   const int status = http.POST(body);
+  if (status != HTTP_CODE_NO_CONTENT) client.stop();
   http.end();
   if (status < 200 || status >= 300) {
     report("[LOG WEB] Kirim gagal (HTTP " + String(status) + "); antrean akan dicoba lagi.");
@@ -970,6 +976,8 @@ void startRuntime() {
 void setup() {
   setupPins();
   Serial.begin(115200);
+  supabaseTls.setInsecure();
+  supabaseHttp.setReuse(true);
   const esp_reset_reason_t resetReason = esp_reset_reason();
   report("[BOOT] reset=" + String(resetReasonLabel(resetReason)) + " (" + String(static_cast<int>(resetReason)) + ")");
   applyPwm(0, 0, 0, 0);
@@ -1011,13 +1019,14 @@ void loop() {
     sampleEnvironment();
     reportSensorSample();
   }
-  if (now - lastLed >= LED_INTERVAL_MS) {
-    lastLed = now;
-    pollLed();
-  }
   if (now - lastLog >= LOG_INTERVAL_MS) {
     lastLog = now;
     postTelemetry();
+  }
+  now = millis();
+  if (now - lastLed >= LED_INTERVAL_MS) {
+    lastLed = now;
+    pollLed();
   }
   if (millis() - lastSensorDiagnostic >= SENSOR_DIAGNOSTIC_INTERVAL_MS) {
     lastSensorDiagnostic = millis();
