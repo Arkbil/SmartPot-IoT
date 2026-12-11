@@ -1,4 +1,5 @@
 #include <WiFi.h>
+#include <esp_random.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <StreamString.h>
@@ -57,10 +58,9 @@ constexpr unsigned long ULTRASONIC_INTERVAL_MS = 70;
 constexpr unsigned long LED_INTERVAL_MS = 2500;
 constexpr unsigned long LOG_INTERVAL_MS = 5000;
 constexpr unsigned long SERIAL_UPLOAD_INTERVAL_MS = 10000;
-constexpr size_t SERIAL_LOG_MAX_BYTES = 2048;
+constexpr size_t SERIAL_BATCH_MAX_BYTES = 4096;
+constexpr size_t SERIAL_QUEUE_MAX_BYTES = 8192;
 constexpr unsigned long SENSOR_DIAGNOSTIC_INTERVAL_MS = 15000;
-constexpr size_t DIAGNOSTIC_LOG_MAX_BYTES = 512;
-constexpr size_t EVENT_LOG_MAX_BYTES = SERIAL_LOG_MAX_BYTES - 2 * DIAGNOSTIC_LOG_MAX_BYTES;
 constexpr unsigned long WIFI_RETRY_MS = 10000;
 constexpr unsigned long WIFI_CONNECT_TIMEOUT_MS = 25000;
 constexpr unsigned long WIFI_DISCONNECT_TIMEOUT_MS = 1000;
@@ -127,30 +127,18 @@ unsigned long lastEnvironment = 0, lastUltrasonic = 0, lastLed = 0;
 unsigned long lastLog = 0, bluetoothStartedAt = 0;
 unsigned long temperatureRequestedAt = 0;
 unsigned long lastSerialUpload = 0, lastSensorDiagnostic = 0;
-String remoteSerialLog, bootDiagnosticLog, latestDiagnosticLog;
+String remoteSerialLog;
+size_t serialBatchBytes = 0;
+unsigned long serialDroppedMessages = 0;
+char serialBatchId[33] = {};
 
 void captureRemoteLog(const String &message) {
-  if (message.startsWith("[DIAG BOOT]") || message.startsWith("[DIAG]")) {
-    if (message.length() + 1 > DIAGNOSTIC_LOG_MAX_BYTES) return;
-    String &snapshot = message.startsWith("[DIAG BOOT]") ? bootDiagnosticLog : latestDiagnosticLog;
-    snapshot = message;
-    snapshot += '\n';
+  const size_t length = remoteSerialLog.length() + message.length() + 1;
+  if (serialDroppedMessages || length > SERIAL_QUEUE_MAX_BYTES || !remoteSerialLog.reserve(length)) {
+    ++serialDroppedMessages;
     return;
   }
-  const char *sanitized = nullptr;
-  if (message.startsWith("[WIFI] Terhubung.")) sanitized = "[WIFI] Terhubung.";
-  else if (message.startsWith("[WIFI] Menghubungkan ke ")) sanitized = "[WIFI] Menghubungkan; timeout 25 detik.";
-  else if (!message.startsWith("[WIFI]") && !message.startsWith("[LED]") && !message.startsWith("[CLOUD]") &&
-           !message.startsWith("[TLS]") && !message.startsWith("[BT]") &&
-           !message.startsWith("[BH1750]") && !message.startsWith("[DS18B20]")) return;
-
-  const size_t addedLength = (sanitized ? strlen(sanitized) : message.length()) + 1;
-  if (addedLength > EVENT_LOG_MAX_BYTES) return;
-  while (remoteSerialLog.length() + addedLength > EVENT_LOG_MAX_BYTES) {
-    const int nextLine = remoteSerialLog.indexOf('\n');
-    remoteSerialLog.remove(0, nextLine < 0 ? remoteSerialLog.length() : nextLine + 1);
-  }
-  remoteSerialLog += sanitized ? sanitized : message.c_str();
+  remoteSerialLog += message;
   remoteSerialLog += '\n';
 }
 
@@ -173,7 +161,7 @@ void stopBluetooth() {
   SerialBT.end();
   SerialBT.memrelease();
   bluetoothActive = false;
-  Serial.println("[BT] RAM dilepas. Bluetooth aktif lagi setelah restart.");
+  report("[BT] RAM dilepas. Bluetooth aktif lagi setelah restart.");
 }
 
 bool saveWifi(const String &ssid, const String &password) {
@@ -594,28 +582,46 @@ void postTelemetry() {
 }
 
 void uploadRemoteSerial() {
-  if (!cloudReady()) return;
+  if (!cloudReady() || remoteSerialLog.isEmpty()) return;
+  if (!serialBatchBytes) {
+    serialBatchBytes = min(static_cast<size_t>(remoteSerialLog.length()), SERIAL_BATCH_MAX_BYTES);
+    if (serialBatchBytes < remoteSerialLog.length()) {
+      const int newline = remoteSerialLog.lastIndexOf('\n', serialBatchBytes - 1);
+      if (newline >= 0) serialBatchBytes = newline + 1;
+    }
+    uint32_t randomWords[4];
+    esp_fill_random(randomWords, sizeof(randomWords));
+    snprintf(serialBatchId, sizeof(serialBatchId), "%08lx%08lx%08lx%08lx",
+             static_cast<unsigned long>(randomWords[0]), static_cast<unsigned long>(randomWords[1]),
+             static_cast<unsigned long>(randomWords[2]), static_cast<unsigned long>(randomWords[3]));
+  }
+
   WiFiClientSecure client;
   client.setInsecure(); // Same HTTPS configuration as telemetry in this prototype.
   client.setHandshakeTimeout(3);
   HTTPClient http;
-  if (!http.begin(client, String(SUPABASE_URL) + "/rest/v1/rpc/smartpot_publish_serial_log")) return;
+  if (!http.begin(client, String(SUPABASE_URL) + "/rest/v1/rpc/smartpot_append_serial_log")) return;
   http.setConnectTimeout(2000);
   http.setTimeout(2000);
   addCommonHeaders(http);
   JsonDocument json;
-  String snapshot;
-  snapshot.reserve(bootDiagnosticLog.length() + remoteSerialLog.length() + latestDiagnosticLog.length());
-  snapshot += bootDiagnosticLog;
-  snapshot += remoteSerialLog;
-  snapshot += latestDiagnosticLog;
-  if (snapshot.isEmpty()) { http.end(); return; }
-  json["log_text"] = snapshot;
+  json["batch_id"] = serialBatchId;
+  json["log_text"] = remoteSerialLog.substring(0, serialBatchBytes);
   String body;
   serializeJson(json, body);
   const int status = http.POST(body);
-  if (status < 200 || status >= 300) Serial.printf("[LOG WEB] Kirim gagal (HTTP %d)\n", status);
   http.end();
+  if (status < 200 || status >= 300) {
+    report("[LOG WEB] Kirim gagal (HTTP " + String(status) + "); antrean akan dicoba lagi.");
+    return;
+  }
+  remoteSerialLog.remove(0, serialBatchBytes);
+  serialBatchBytes = 0;
+  if (serialDroppedMessages) {
+    const unsigned long dropped = serialDroppedMessages;
+    serialDroppedMessages = 0;
+    report("[LOG WEB] " + String(dropped) + " pesan terlewat saat antrean RAM penuh.");
+  }
 }
 
 String sensorText(float value, const char *unit) {
@@ -630,6 +636,17 @@ String romText(const uint8_t *rom) {
 
 String diagnosticValue(float value) {
   return isfinite(value) ? String(value, 4) : "null";
+}
+
+void reportSensorSample() {
+  for (uint8_t i = 0; i < SENSOR_COUNT; ++i) {
+    report("[SENSOR] " + String(millis() / 1000) + " s | Pot " + (i == 0 ? "A" : "B") +
+           " | soil_adc=" + (soilAdc[i] < 0 ? String("null") : String(soilAdc[i])) +
+           " | soil_pct=" + (soilPercent[i] < 0 ? String("null") : String(soilPercent[i])) +
+           " | suhu_c=" + diagnosticValue(soilTemperature[i]) +
+           " | lux=" + diagnosticValue(lightLux[i]) +
+           " | jarak_lampu_cm=" + diagnosticValue(lampDistance[i]));
+  }
 }
 
 void reportSensorDiagnostics(bool boot) {
@@ -954,12 +971,11 @@ void setup() {
   setupPins();
   Serial.begin(115200);
   const esp_reset_reason_t resetReason = esp_reset_reason();
-  Serial.printf("[BOOT] reset=%s (%d)\n", resetReasonLabel(resetReason), static_cast<int>(resetReason));
+  report("[BOOT] reset=" + String(resetReasonLabel(resetReason)) + " (" + String(static_cast<int>(resetReason)) + ")");
   applyPwm(0, 0, 0, 0);
-  Serial.printf("[BOOT] output commands: relay GPIO%u=%s | PWM R/B/W/FR=0/0/0/0 | TRIG GPIO%u/GPIO%u=LOW\n",
-                static_cast<unsigned>(PIN_RELAY), RELAY_OFF == LOW ? "LOW" : "HIGH",
-                static_cast<unsigned>(LAMP_TRIG[0]), static_cast<unsigned>(LAMP_TRIG[1]));
-  remoteSerialLog.reserve(EVENT_LOG_MAX_BYTES);
+  report("[BOOT] output commands: relay GPIO" + String(PIN_RELAY) + "=" +
+         (RELAY_OFF == LOW ? "LOW" : "HIGH") + " | PWM R/B/W/FR=0/0/0/0 | TRIG GPIO" +
+         String(LAMP_TRIG[0]) + "/GPIO" + String(LAMP_TRIG[1]) + "=LOW");
   loadConfig();
   WiFi.persistent(false); // Kredensial disimpan oleh Preferences, namespace smartpot.
   WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t info) {
@@ -993,6 +1009,7 @@ void loop() {
   if (now - lastEnvironment >= ENV_INTERVAL_MS) {
     lastEnvironment = now;
     sampleEnvironment();
+    reportSensorSample();
   }
   if (now - lastLed >= LED_INTERVAL_MS) {
     lastLed = now;
