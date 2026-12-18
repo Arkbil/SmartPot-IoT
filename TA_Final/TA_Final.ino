@@ -12,6 +12,7 @@
 #include <BH1750.h>
 #include <driver/gpio.h>
 #include <esp_system.h>
+#include <esp_bt.h>
 #include <atomic>
 #include <time.h>
 
@@ -44,14 +45,23 @@ constexpr uint8_t LIGHT_SCL[SENSOR_COUNT] = {33, 21}; // Pot A, Pot B
 TwoWire *const LIGHT_BUSES[SENSOR_COUNT] = {&Wire, &Wire1};
 constexpr const char *LIGHT_BUS_NAMES[SENSOR_COUNT] = {"Wire", "Wire1"};
 constexpr const char *DS_KEYS[SENSOR_COUNT] = {"dsRom1", "dsRom2"};
-constexpr const char *SOIL_CAL_KEYS[SENSOR_COUNT] = {"soilCal1", "soilCal2"};
+// Versi baru memakai acuan sementara, kalibrasi lama tetap tersimpan di NVS.
+constexpr const char *SOIL_CAL_KEYS[SENSOR_COUNT] = {"soilCal1v2", "soilCal2v2"};
 constexpr const char *SOIL_ON_KEYS[SENSOR_COUNT] = {"soilOn1", "soilOn2"};
 
 constexpr uint8_t RELAY_OFF = LOW;
-constexpr int NILAI_KERING = 3800;
-constexpr int NILAI_BASAH = 1500;
+// Acuan sementara dari perkiraan pengguna, perlu verifikasi kering/basah fisik.
+constexpr int SOIL_DRY_DEFAULT[SENSOR_COUNT] = {2950, 4090};
+constexpr int SOIL_WET_DEFAULT[SENSOR_COUNT] = {2910, 4000};
 constexpr float ULTRASONIC_MIN_CM = 2.0f;
 constexpr float ULTRASONIC_MAX_CM = 400.0f;
+
+// Penyesuaian nilai sebelum dikirim ke database (indeks 0 = Pot A / sensor 1, indeks 1 = Pot B / sensor 2).
+constexpr float SENSOR_TO_SOIL_CM = 55.0f;                               // Jarak ultrasonik ke permukaan tanah
+// Tinggi tanaman = SENSOR_TO_SOIL_CM dikurangi jarak ultrasonik ke ujung tanaman.
+// Kolom tinggi_tanaman_1 dan tinggi_tanaman_2 (cm) harus ada di tabel smartpot_logs. Jika database menolaknya,
+// firmware berhenti mengirim tinggi sampai restart supaya data lain tetap masuk. Ubah ke false untuk mematikan.
+constexpr bool SEND_PLANT_HEIGHT = true;
 
 constexpr unsigned long ENV_INTERVAL_MS = 2000;
 constexpr unsigned long ULTRASONIC_INTERVAL_MS = 70;
@@ -96,8 +106,8 @@ bool lightBusReady[SENSOR_COUNT] = {};
 bool lightReady[SENSOR_COUNT] = {};
 bool soilEnabled[SENSOR_COUNT] = {true, true};
 bool ultrasonicEnabled = true;
-int soilDry[SENSOR_COUNT] = {NILAI_KERING, NILAI_KERING};
-int soilWet[SENSOR_COUNT] = {NILAI_BASAH, NILAI_BASAH};
+int soilDry[SENSOR_COUNT] = {SOIL_DRY_DEFAULT[0], SOIL_DRY_DEFAULT[1]};
+int soilWet[SENSOR_COUNT] = {SOIL_WET_DEFAULT[0], SOIL_WET_DEFAULT[1]};
 
 String wifiSsid, wifiPassword;
 String usbLine, bluetoothLine;
@@ -116,7 +126,10 @@ bool hstMode = false;
 int soilPercent[SENSOR_COUNT] = {-1, -1};
 int soilAdc[SENSOR_COUNT] = {-1, -1};
 int activeHst = -1;
-float lampDistance[SENSOR_COUNT] = {NAN, NAN};
+float lampDistance[SENSOR_COUNT] = {NAN, NAN};    // Jarak ultrasonik valid tanpa koreksi offset
+float lampDistanceRaw[SENSOR_COUNT] = {NAN, NAN}; // Jarak ultrasonik mentah, dipakai untuk tinggi tanaman
+float plantHeight[SENSOR_COUNT] = {NAN, NAN};
+bool plantHeightRejected = false; // true jika database menolak kolom tinggi_tanaman
 float soilTemperature[SENSOR_COUNT] = {NAN, NAN};
 float lightLux[SENSOR_COUNT] = {NAN, NAN};
 int pwmRed = 0, pwmBlue = 0, pwmWhite = 0, pwmFarRed = 0;
@@ -157,13 +170,21 @@ void startBluetoothConfig() {
   report(bluetoothActive ? "[BT] Jendela konfigurasi aktif 60 detik." : "[BT] Gagal memulai konfigurasi.");
 }
 
+// ESP32 memanggil abort() bila hemat daya (modem sleep) Wi-Fi dimatikan saat Bluetooth aktif.
+// Karena itu setSleep(false) hanya boleh dipanggil ketika Bluetooth tidak aktif.
+void applyWifiSleepPolicy() {
+  if (bluetoothActive || WiFi.getMode() == WIFI_OFF) return;
+  if (!WiFi.setSleep(false)) report("[WIFI] Gagal menonaktifkan hemat daya Wi-Fi.");
+}
+
 void stopBluetooth() {
   if (!bluetoothActive) return;
   report("[BT] Bluetooth dimatikan agar RAM cukup untuk HTTPS.");
   SerialBT.flush();
   SerialBT.end();
-  SerialBT.memrelease();
+  esp_bt_controller_mem_release(ESP_BT_MODE_BTDM); // Pengganti SerialBT.memrelease(), tersedia di semua versi core.
   bluetoothActive = false;
+  applyWifiSleepPolicy();
   report("[BT] RAM dilepas. Bluetooth aktif lagi setelah restart.");
 }
 
@@ -229,7 +250,7 @@ void beginWifi() {
     return;
   }
   WiFi.setAutoReconnect(false);
-  if (!WiFi.setSleep(false)) report("[WIFI] Gagal menonaktifkan hemat daya Wi-Fi.");
+  if (runtimeStarted) applyWifiSleepPolicy(); // Sebelum runtime dimulai, Bluetooth belum berjalan: biarkan modem sleep.
   wifiState = WifiState::Connecting;
   wifiStateSince = millis();
   report("[WIFI] Menghubungkan ke " + wifiSsid + "; timeout 25 detik.");
@@ -303,8 +324,12 @@ void serviceUltrasonic(unsigned long now) {
   lastUltrasonic = now;
   const unsigned long duration = readUltrasonicPulse(LAMP_TRIG[ultrasonicIndex], LAMP_ECHO[ultrasonicIndex]);
   const float distance = echoDistanceCm(duration);
-  lampDistance[ultrasonicIndex] = distance >= ULTRASONIC_MIN_CM && distance <= ULTRASONIC_MAX_CM
+  const bool distanceValid = distance >= ULTRASONIC_MIN_CM && distance <= ULTRASONIC_MAX_CM;
+  lampDistanceRaw[ultrasonicIndex] = distanceValid ? distance : NAN;
+  lampDistance[ultrasonicIndex] = distanceValid
     ? distance : NAN;
+  plantHeight[ultrasonicIndex] = distanceValid
+    ? fmaxf(0.0f, SENSOR_TO_SOIL_CM - distance) : NAN;
   if (ultrasonicIndex == 1) {
     potBEchoUs = duration;
     potBDistanceSampled = true;
@@ -558,6 +583,11 @@ void postTelemetry() {
   setNullable(json, "intensitas_cahaya_2", lightLux[1]);
   setNullable(json, "jarak_lampu_1", lampDistance[0]);
   setNullable(json, "jarak_lampu_2", lampDistance[1]);
+  const bool sendHeight = SEND_PLANT_HEIGHT && !plantHeightRejected;
+  if (sendHeight) {
+    setNullable(json, "tinggi_tanaman_1", plantHeight[0]);
+    setNullable(json, "tinggi_tanaman_2", plantHeight[1]);
+  }
   if (activeHst > 0) json["hst"] = activeHst;
   else json["hst"] = nullptr;
   json["fase_tanaman"] = activePhase;
@@ -581,7 +611,14 @@ void postTelemetry() {
   const int status = http.POST(body);
   lastTelemetryHttpStatus = status;
   if (status == HTTP_CODE_CREATED) report("[CLOUD] Log tersimpan (HTTP 201)");
-  else reportHttpError("CLOUD", status, client);
+  else {
+    // Tabel tanpa kolom tinggi_tanaman menolak seluruh baris. Hentikan pengiriman tinggi agar data lain tetap masuk.
+    if (sendHeight && status == HTTP_CODE_BAD_REQUEST && http.getString().indexOf("tinggi_tanaman") >= 0) {
+      plantHeightRejected = true;
+      report("[CLOUD] Kolom tinggi_tanaman_1/_2 tidak ada di smartpot_logs; tinggi tidak dikirim sampai restart.");
+    }
+    reportHttpError("CLOUD", status, client);
+  }
   if (status != HTTP_CODE_CREATED || http.getSize() != 0) client.stop();
   http.end();
 }
@@ -806,7 +843,9 @@ void printStatus() {
     report("Suhu " + slot + ": " + sensorText(soilTemperature[i], "C") +
            " | ROM " + (dsBound[i] ? romText(dsRom[i]) : "belum dipetakan"));
     report("Lux " + slot + ": " + sensorText(lightLux[i], "lux"));
-    report("Jarak lampu " + slot + ": " + sensorText(lampDistance[i], "cm"));
+    report("Jarak lampu " + slot + ": " + sensorText(lampDistance[i], "cm") +
+           " | mentah " + sensorText(lampDistanceRaw[i], "cm"));
+    report("Tinggi tanaman " + slot + ": " + sensorText(plantHeight[i], "cm"));
   }
   report(ultrasonicEnabled ? "Ultrasonik: ON" : "Ultrasonik: OFF sampai diaktifkan atau restart.");
   report("Pompa: OFF (terkunci; prasyarat penyiraman belum ditentukan).");
@@ -874,6 +913,8 @@ void processCommand(String command) {
     ultrasonicEnabled = upper == "ULTRA ON";
     if (!ultrasonicEnabled) {
       for (float &distance : lampDistance) distance = NAN;
+      for (float &distance : lampDistanceRaw) distance = NAN;
+      for (float &height : plantHeight) height = NAN;
       potBDistanceSampled = false;
     }
     report(ultrasonicEnabled ? "[OK] Ultrasonik ON." : "[OK] Ultrasonik OFF sampai restart atau ULTRA ON.");
@@ -947,7 +988,6 @@ const char *resetReasonLabel(esp_reset_reason_t reason) {
     case ESP_RST_TASK_WDT: return "TASK_WATCHDOG";
     case ESP_RST_WDT: return "WATCHDOG";
     case ESP_RST_BROWNOUT: return "BROWNOUT";
-    case ESP_RST_PWR_GLITCH: return "POWER_GLITCH";
     default: return "OTHER";
   }
 }
